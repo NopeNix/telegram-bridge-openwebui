@@ -14,11 +14,11 @@ id was used. When the user replies to that message, the bridge looks up
 the originating OWUI chat id and continues the conversation there.
 
 Features:
-- Model auto-resolution: env var -> user OWUI default -> first available
+- Uses DEFAULT_MODEL as its sole default model selection
 - Streaming responses with throttled message edits
 - Multi-message chunking for long replies
 - Image (photo) support via OWUI file upload
-- Per-chat system prompt (/system)
+- Model system prompt and settings are managed in Open WebUI
 - Model switching at runtime (/model)
 - Persistent sessions across container restarts
 - Real HTTP /health endpoint for container orchestration
@@ -59,12 +59,13 @@ from telegram.ext import (
 TELEGRAM_BOT_TOKEN: str = os.environ["TELEGRAM_BOT_TOKEN"]
 OPENWEBUI_BASE_URL: str = os.environ.get("OPENWEBUI_BASE_URL", "http://localhost:3000").rstrip("/")
 OPENWEBUI_API_KEY: str = os.environ["OPENWEBUI_API_KEY"]
-DEFAULT_MODEL: str = os.environ.get("DEFAULT_MODEL", "")
-DEFAULT_SYSTEM_PROMPT: str = os.environ.get("DEFAULT_SYSTEM_PROMPT", "")
+DEFAULT_MODEL: str = os.environ.get("DEFAULT_MODEL", "").strip()
 ALLOWED_USER_IDS: set[int] = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()
 }
 REQUEST_TIMEOUT: float = float(os.environ.get("REQUEST_TIMEOUT", "120"))
+CHAT_TASK_TIMEOUT: float = 600.0
+CHAT_TASK_POLL_INTERVAL: float = 1.0
 SESSIONS_FILE: str = os.environ.get("SESSIONS_FILE", "/app/data/sessions.json")
 WEBHOOK_URL: str = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PORT: int = int(os.environ.get("WEBHOOK_PORT", "8089"))
@@ -131,6 +132,86 @@ def image_file_ref(file_id: str) -> dict[str, str]:
     }
 
 
+def model_request_options(model_record: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Translate Open WebUI model defaults into chat-completion request fields."""
+    meta = (model_record or {}).get("meta", {})
+    if not isinstance(meta, dict):
+        return {}
+
+    options: dict[str, Any] = {}
+    tool_ids = meta.get("toolIds")
+    if isinstance(tool_ids, list):
+        configured_tools = [
+            tool_id for tool_id in tool_ids if isinstance(tool_id, str) and tool_id
+        ]
+        if configured_tools:
+            options["tool_ids"] = configured_tools
+
+    feature_ids = meta.get("defaultFeatureIds")
+    if isinstance(feature_ids, list):
+        configured_features = {
+            feature_id: True
+            for feature_id in feature_ids
+            if isinstance(feature_id, str) and feature_id
+        }
+        if configured_features:
+            options["features"] = configured_features
+
+    filter_ids = meta.get("defaultFilterIds")
+    if isinstance(filter_ids, list):
+        configured_filters = [
+            filter_id for filter_id in filter_ids if isinstance(filter_id, str) and filter_id
+        ]
+        if configured_filters:
+            options["filter_ids"] = configured_filters
+
+    machine_id = meta.get("machineId")
+    if isinstance(machine_id, str) and machine_id:
+        options["machine_id"] = machine_id
+
+    return options
+
+
+def chat_branch_messages(
+    history: dict[str, Any], parent_message_id: Optional[str]
+) -> list[dict[str, Any]]:
+    """Return conversation and tool messages on the active branch through its parent."""
+    stored_messages = history.get("messages", {})
+    if not isinstance(stored_messages, dict):
+        return []
+
+    branch: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    current_id = parent_message_id
+    while current_id and current_id not in seen:
+        seen.add(current_id)
+        message = stored_messages.get(current_id)
+        if not isinstance(message, dict):
+            break
+        branch.append(message)
+        parent_id = message.get("parentId")
+        current_id = str(parent_id) if parent_id else None
+    branch.reverse()
+
+    result: list[dict[str, Any]] = []
+    for message in branch:
+        role = message.get("role")
+        content = message.get("content")
+        if role not in ("user", "assistant", "tool"):
+            continue
+
+        api_message: dict[str, Any] = {"role": role}
+        if isinstance(content, (str, list)):
+            api_message["content"] = content
+        for field in ("name", "tool_call_id", "tool_calls", "function_call", "refusal"):
+            if field in message:
+                api_message[field] = message[field]
+
+        if "content" in api_message or "tool_calls" in api_message or "function_call" in api_message:
+            result.append(api_message)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Open WebUI client
 # ---------------------------------------------------------------------------
@@ -152,6 +233,34 @@ class OpenWebUI:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def _get_with_retry(
+        self,
+        path: str,
+        *,
+        params: Optional[dict[str, str]] = None,
+        timeout: Optional[httpx.Timeout] = None,
+    ) -> httpx.Response:
+        delay = 0.25
+        for attempt in range(3):
+            try:
+                options: dict[str, Any] = {}
+                if params is not None:
+                    options["params"] = params
+                if timeout is not None:
+                    options["timeout"] = timeout
+                response = await self._client.get(path, **options)
+                response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 or attempt == 2:
+                    raise
+            except httpx.RequestError:
+                if attempt == 2:
+                    raise
+            await asyncio.sleep(delay)
+            delay *= 2
+        raise RuntimeError("Open WebUI GET retry loop ended unexpectedly.")
+
     async def healthcheck(self) -> bool:
         try:
             r = await self._client.get("/api/models", timeout=5.0)
@@ -161,8 +270,9 @@ class OpenWebUI:
 
     async def list_models(self) -> list[dict[str, Any]]:
         """Return available models (handles both flat and wrapped response shapes)."""
-        r = await self._client.get("/api/models")
-        r.raise_for_status()
+        r = await self._get_with_retry(
+            "/api/models", timeout=httpx.Timeout(15.0, connect=5.0)
+        )
         data = r.json()
         if isinstance(data, dict) and isinstance(data.get("data"), list):
             return data["data"]
@@ -170,40 +280,21 @@ class OpenWebUI:
             return data
         return []
 
-    async def get_user_default_model(self) -> Optional[str]:
-        """Fetch the authenticated user's UI default model."""
+    async def get_model_record(self, model: str) -> Optional[dict[str, Any]]:
+        """Fetch the workspace model settings used by the Open WebUI chat UI."""
         try:
-            # Tight timeout so this can't block startup for two minutes when
-            # OWUI is unreachable.
-            r = await self._client.get(
-                "/api/v1/users/user/settings",
-                timeout=httpx.Timeout(5.0, connect=5.0),
+            response = await self._get_with_retry(
+                "/api/v1/models/model",
+                params={"id": model},
+                timeout=httpx.Timeout(15.0, connect=5.0),
             )
-            if r.status_code != 200:
-                log.warning(
-                    "User-settings endpoint returned %s: %s",
-                    r.status_code, r.text[:200],
-                )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
                 return None
-            data = r.json()
-            models = data.get("ui", {}).get("models", [])
-            if models and models[0]:
-                return models[0]
-            log.warning("User-settings endpoint returned no model in ui.models")
-            return None
-        except httpx.TimeoutException as e:
-            log.warning("User-settings request timed out: %s", repr(e))
-            return None
-        except httpx.HTTPError as e:
-            log.warning("User-settings HTTP error: %s: %s", type(e).__name__, e)
-            return None
-        except Exception as e:
-            # Last-resort: log the full exception so it's never silently empty.
-            log.warning(
-                "User-settings fetch failed unexpectedly: %s: %s",
-                type(e).__name__, e or repr(e),
-            )
-            return None
+            raise
+
+        data = response.json()
+        return data if isinstance(data, dict) else None
 
     async def new_chat(
         self,
@@ -305,7 +396,6 @@ class OpenWebUI:
         chat_id: str,
         model: str,
         content: str,
-        system_prompt: Optional[str] = None,
         file_ids: Optional[list[str]] = None,
         assistant_message_id: Optional[str] = None,
         user_message: Optional[dict[str, Any]] = None,
@@ -313,12 +403,23 @@ class OpenWebUI:
         stream: bool = False,
     ) -> Any:
         """
-        Run a completion. If stream=True, returns an async iterator yielding text chunks.
-        Otherwise returns the full assistant text.
+        Run Open WebUI's native saved-chat completion and yield persisted text updates.
         """
-        messages: list[dict[str, Any]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
+        if not stream:
+            raise ValueError("Open WebUI's native tool execution requires streaming mode.")
+        if not assistant_message_id or not user_message:
+            raise ValueError("A saved chat completion requires message ids and user_message.")
+
+        model_record = await self.get_model_record(model)
+        chat = await self.get_chat(
+            chat_id, timeout=httpx.Timeout(15.0, connect=5.0)
+        )
+        parent_message_id = user_message.get("parentId")
+        history = chat.get("history", {})
+        messages = chat_branch_messages(
+            history if isinstance(history, dict) else {},
+            str(parent_message_id) if parent_message_id else None,
+        )
         user_content: Any = content
         if image_data_url:
             user_content = [
@@ -331,59 +432,86 @@ class OpenWebUI:
             "model": model,
             "messages": messages,
             "chat_id": chat_id,
-            "stream": stream,
-            "metadata": {"chat_id": chat_id},
+            "stream": True,
+            "session_id": str(uuid.uuid4()),
+            "background_tasks": {
+                "title_generation": False,
+                "tags_generation": False,
+                "follow_up_generation": False,
+            },
         }
-        if assistant_message_id:
-            payload["id"] = assistant_message_id
-        if user_message:
-            payload["user_message"] = user_message
+        payload["id"] = assistant_message_id
+        payload["user_message"] = user_message
+        payload.update(model_request_options(model_record))
         if file_ids:
             payload["files"] = [image_file_ref(fid) for fid in file_ids]
 
-        if stream:
-            return self._stream(payload)
-        r = await self._client.post("/api/chat/completions", json=payload)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        return self._stream_saved_completion(payload, chat_id, assistant_message_id)
 
-    async def _stream(self, payload: dict[str, Any]) -> AsyncIterator[str]:
-        async with self._client.stream("POST", "/api/chat/completions", json=payload) as resp:
-            if resp.is_error:
-                # Read the body so the existing HTTP error handler can show it.
-                await resp.aread()
-            resp.raise_for_status()
-            buffer = ""
-            async for chunk in resp.aiter_text():
-                buffer += chunk
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    line = line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        return
-                    try:
-                        obj = json.loads(data)
-                        delta = obj["choices"][0].get("delta", {}).get("content", "")
-                        if delta:
-                            yield delta
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
-            # A final SSE frame may not end with a newline, so it remains in
-            # the buffer after aiter_text() finishes.
-            line = buffer.strip()
-            if line.startswith("data:"):
-                data = line[5:].strip()
-                if data and data != "[DONE]":
-                    try:
-                        obj = json.loads(data)
-                        delta = obj["choices"][0].get("delta", {}).get("content", "")
-                        if isinstance(delta, str) and delta:
-                            yield delta
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        pass
+    async def _stream_saved_completion(
+        self, payload: dict[str, Any], chat_id: str, assistant_message_id: str
+    ) -> AsyncIterator[str]:
+        response = await self._client.post("/api/chat/completions", json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("status") is not True:
+            raise RuntimeError("Open WebUI did not accept the saved-chat completion.")
+        if result.get("chat_id") and result["chat_id"] != chat_id:
+            raise RuntimeError("Open WebUI returned a different chat for the completion.")
+
+        deadline = time.monotonic() + CHAT_TASK_TIMEOUT
+        last_text = ""
+        poll_interval = CHAT_TASK_POLL_INTERVAL
+        request_timeout = httpx.Timeout(10.0, connect=5.0)
+
+        while time.monotonic() < deadline:
+            task_response = await self._get_with_retry(
+                f"/api/tasks/chat/{chat_id}", timeout=request_timeout
+            )
+            task_state = task_response.json()
+            task_ids = task_state.get("task_ids", []) if isinstance(task_state, dict) else None
+            if not isinstance(task_ids, list):
+                raise RuntimeError("Open WebUI returned an invalid chat-task status.")
+
+            chat = await self.get_chat(chat_id, timeout=request_timeout)
+            history = chat.get("history", {})
+            stored_messages = history.get("messages", {}) if isinstance(history, dict) else {}
+            assistant = (
+                stored_messages.get(assistant_message_id, {})
+                if isinstance(stored_messages, dict)
+                else {}
+            )
+            if not isinstance(assistant, dict):
+                assistant = {}
+
+            if assistant.get("error"):
+                raise RuntimeError(
+                    "Open WebUI reported a completion error. Check the saved chat for details."
+                )
+
+            text = assistant.get("content")
+            if isinstance(text, str) and text.startswith(last_text):
+                delta = text[len(last_text):]
+                if delta:
+                    yield delta
+                last_text = text
+            elif isinstance(text, str) and text and not last_text:
+                yield text
+                last_text = text
+
+            if not task_ids and assistant.get("done") is True:
+                if not last_text.strip():
+                    raise RuntimeError(
+                        "Open WebUI finished without a readable assistant response."
+                    )
+                return
+
+            await asyncio.sleep(poll_interval)
+            poll_interval = min(poll_interval * 1.5, 5.0)
+
+        raise TimeoutError(
+            f"Open WebUI completion exceeded the {int(CHAT_TASK_TIMEOUT)} second limit."
+        )
 
     async def upload_file(self, file_bytes: bytes, filename: str) -> str:
         """Upload a binary file to OWUI and return its file id."""
@@ -400,37 +528,32 @@ class OpenWebUI:
                 file_id = file_id.rsplit("/api/v1/files/", 1)[1].split("/", 1)[0]
             return file_id
 
-    async def get_latest_assistant_text(self, chat_id: str) -> str:
-        """Read the latest assistant text from a saved chat."""
-        r = await self._client.get(f"/api/v1/chats/{chat_id}")
-        r.raise_for_status()
+    async def get_chat(
+        self, chat_id: str, timeout: Optional[httpx.Timeout] = None
+    ) -> dict[str, Any]:
+        """Fetch a saved chat from Open WebUI."""
+        r = await self._get_with_retry(f"/api/v1/chats/{chat_id}", timeout=timeout)
         data = r.json()
         chat = data.get("chat", data)
+        if not isinstance(chat, dict):
+            raise RuntimeError("Open WebUI returned an invalid chat record.")
+        return chat
+
+    async def get_assistant_message(
+        self, chat_id: str, assistant_message_id: str
+    ) -> dict[str, Any]:
+        """Read a specific assistant message saved in a chat."""
+        chat = await self.get_chat(chat_id)
         history = chat.get("history", {})
-        history_messages = history.get("messages", {})
-
-        current_id = history.get("currentId")
-        if current_id and isinstance(history_messages, dict):
-            current = history_messages.get(current_id, {})
-            if current.get("role") == "assistant" and isinstance(current.get("content"), str):
-                if current["content"].strip():
-                    return current["content"]
-
-        messages = chat.get("messages", [])
-        if isinstance(messages, list):
-            for message in reversed(messages):
-                if message.get("role") == "assistant":
-                    content = message.get("content")
-                    if isinstance(content, str) and content.strip():
-                        return content
-        return ""
+        messages = history.get("messages", {}) if isinstance(history, dict) else {}
+        message = messages.get(assistant_message_id) if isinstance(messages, dict) else None
+        if not isinstance(message, dict):
+            raise RuntimeError("Open WebUI did not save the requested assistant message.")
+        return message
 
     async def get_current_message_id(self, chat_id: str) -> Optional[str]:
         """Return the active leaf message ID to use as the next turn's parent."""
-        r = await self._client.get(f"/api/v1/chats/{chat_id}")
-        r.raise_for_status()
-        data = r.json()
-        chat = data.get("chat", data)
+        chat = await self.get_chat(chat_id)
         history = chat.get("history", {})
         current_id = history.get("currentId")
         if current_id:
@@ -465,7 +588,7 @@ owui = OpenWebUI(OPENWEBUI_BASE_URL, OPENWEBUI_API_KEY)
 @dataclass
 class ResolvedModel:
     name: str
-    source: str  # one of: "env", "user-settings", "first-available", "explicit"
+    source: str
 
     def __str__(self) -> str:
         return f"{self.name} (from {self.source})"
@@ -476,46 +599,23 @@ _current_model_lock = threading.Lock()
 
 
 async def resolve_model(specific: Optional[str] = None) -> ResolvedModel:
-    """
-    Decide which model to use. Priority:
-    1. Explicit `specific` arg (from /model command)
-    2. DEFAULT_MODEL env var
-    3. User's OWUI default (ui.models[0] from /api/v1/users/user/settings)
-    4. First available model from /api/models
-    """
-    if specific:
-        models = await owui.list_models()
-        valid_ids = {m.get("id") for m in models}
-        if specific not in valid_ids:
-            log.warning("Model '%s' not in available list (proceeding anyway)", specific)
-        return ResolvedModel(specific, "explicit (/model command)")
-
-    if DEFAULT_MODEL:
-        return ResolvedModel(DEFAULT_MODEL, "env DEFAULT_MODEL")
-
-    user_default = await owui.get_user_default_model()
-    if user_default:
-        return ResolvedModel(user_default, "user settings (ui.models[0])")
+    """Resolve the configured model or an explicit /model selection."""
+    model_id = specific or DEFAULT_MODEL
+    if not model_id:
+        raise RuntimeError("DEFAULT_MODEL is required.")
 
     models = await owui.list_models()
-    if models:
-        first_id = models[0].get("id")
-        if first_id:
-            return ResolvedModel(first_id, "first from /api/models")
+    valid_ids = {model.get("id") for model in models}
+    if model_id not in valid_ids:
+        raise RuntimeError(f"Open WebUI does not expose model {model_id!r}.")
 
-    raise RuntimeError(
-        "No model could be resolved. Set DEFAULT_MODEL in .env, or configure "
-        "a default model in Open WebUI user settings, or expose at least one model."
-    )
+    source = "explicit (/model command)" if specific else "env DEFAULT_MODEL"
+    return ResolvedModel(model_id, source)
 
 
 def current_model() -> ResolvedModel:
     if _current_model is None:
-        raise RuntimeError(
-            "No model resolved. Set DEFAULT_MODEL in .env, configure a default "
-            "in Open WebUI user settings, or ensure /api/models returns at "
-            "least one entry."
-        )
+        raise RuntimeError("No model resolved. Set DEFAULT_MODEL.")
     return _current_model
 
 
@@ -606,7 +706,7 @@ class SessionStore:
             entry = self._data["sessions"].setdefault(str(user_id), {})
             return UserSession(
                 chat_id=entry.get("chat_id"),
-                system_prompt=entry.get("system_prompt") or DEFAULT_SYSTEM_PROMPT or None,
+                system_prompt=entry.get("system_prompt") or None,
             )
 
     def update(self, user_id: int, *, chat_id: Optional[str] = None,
@@ -789,17 +889,13 @@ class _BaseHandler(BaseHTTPRequestHandler):
                 timeout=REQUEST_TIMEOUT,
             )
         except Exception as e:
-            log.exception("Telegram send failed")
-            self._write_json(502, {"error": f"telegram request failed: {e}"})
+            log.error("Telegram send failed (%s)", type(e).__name__)
+            self._write_json(502, {"error": "telegram request failed"})
             return
 
         if resp.status_code != 200:
-            try:
-                err = resp.json().get("description", resp.text)
-            except Exception:
-                err = resp.text
-            log.error("Telegram API error %s: %s", resp.status_code, err)
-            self._write_json(502, {"error": f"telegram: {err}"})
+            log.error("Telegram API returned HTTP %s", resp.status_code)
+            self._write_json(502, {"error": "telegram API request failed"})
             return
 
         telegram_message_id = resp.json()["result"]["message_id"]
@@ -895,13 +991,17 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not args:
         try:
             models = await owui.list_models()
+            active_model = current_model()
         except Exception as e:
-            await update.message.reply_text(f"❌ Could not list models: {e}")
+            log.error("Model listing failed (%s)", type(e).__name__)
+            await update.message.reply_text(
+                telegram_error_message(e, "listing Open WebUI models")
+            )
             return
         model_lines = "\n".join(f"  • `{m.get('id')}`" for m in models[:25])
         await update.message.reply_text(
-            f"Current model: `{current_model().name}`\n"
-            f"Source: {current_model().source}\n\n"
+            f"Current model: `{active_model.name}`\n"
+            f"Source: {active_model.source}\n\n"
             f"Available models (first 25):\n{model_lines}\n\n"
             f"Use `/model <name>` to switch.",
             parse_mode=ParseMode.MARKDOWN,
@@ -917,29 +1017,26 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             parse_mode=ParseMode.MARKDOWN,
         )
     except Exception as e:
-        await update.message.reply_text(f"❌ Could not switch model: {e}")
+        log.error("Model switch failed (%s)", type(e).__name__)
+        await update.message.reply_text(
+            telegram_error_message(e, "switching the model")
+        )
 
 
 @authorized
 async def cmd_system(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = context.args or []
-    user_id = update.effective_user.id
-    s = sessions.get(user_id)
 
     if not args or args[0].lower() == "show":
-        prompt = s.system_prompt or "(none — using OWUI default behavior)"
-        await update.message.reply_text(f"Current system prompt:\n\n{prompt}")
+        await update.message.reply_text(
+            "The active model's system prompt is managed in Open WebUI. "
+            "Telegram does not override it."
+        )
         return
 
-    if args[0].lower() in ("clear", "reset", "none"):
-        sessions.update(user_id, clear_system_prompt=True)
-        await update.message.reply_text("✅ System prompt cleared.")
-        return
-
-    prompt = " ".join(args)
-    sessions.update(user_id, system_prompt=prompt)
     await update.message.reply_text(
-        f"✅ System prompt set. It will be applied to your next message:\n\n{prompt}"
+        "Telegram-side system prompt overrides are disabled so Open WebUI remains "
+        "the source of truth. Edit the model prompt in Open WebUI instead."
     )
 
 
@@ -992,7 +1089,10 @@ def _resolve_target_chat_id(update: Update, user_id: int) -> Optional[str]:
 
 
 async def _stream_reply_to_telegram(
-    update: Update, chat_id: str, stream: AsyncIterator[str]
+    update: Update,
+    chat_id: str,
+    assistant_message_id: str,
+    stream: AsyncIterator[str],
 ) -> Optional[int]:
     """Edit a placeholder message as tokens arrive, then chunk if needed.
 
@@ -1011,7 +1111,10 @@ async def _stream_reply_to_telegram(
             try:
                 await placeholder.edit_text(preview + " …")
             except Exception as e:
-                log.warning("Could not update Telegram response preview: %s", e)
+                log.warning(
+                    "Could not update Telegram response preview (%s)",
+                    type(e).__name__,
+                )
             last_edit = now
 
     if not accumulated.strip():
@@ -1020,9 +1123,14 @@ async def _stream_reply_to_telegram(
             chat_id,
         )
         try:
-            accumulated = await owui.get_latest_assistant_text(chat_id)
+            assistant = await owui.get_assistant_message(chat_id, assistant_message_id)
+            content = assistant.get("content")
+            accumulated = content if isinstance(content, str) else ""
         except Exception as e:
-            log.warning("Could not retrieve saved Open WebUI response: %s", e)
+            log.warning(
+                "Could not retrieve saved Open WebUI response (%s)",
+                type(e).__name__,
+            )
 
     if not accumulated.strip():
         log.error("No assistant text was available for Telegram (chat %s)", chat_id)
@@ -1033,7 +1141,10 @@ async def _stream_reply_to_telegram(
         try:
             await placeholder.edit_text(chunks[0])
         except Exception as e:
-            log.warning("Could not replace Telegram response placeholder: %s", e)
+            log.warning(
+                "Could not replace Telegram response placeholder (%s)",
+                type(e).__name__,
+            )
             await update.message.reply_text(chunks[0])
 
     for extra in chunks[1:]:
@@ -1046,6 +1157,21 @@ async def _stream_reply_to_telegram(
     return backlink_msg.message_id
 
 
+def telegram_error_message(error: Exception, operation: str) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return (
+            f"❌ Open WebUI returned HTTP {error.response.status_code} while "
+            f"{operation}. Check Open WebUI availability and API permissions."
+        )
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return f"❌ Open WebUI timed out while {operation}. Please try again."
+    if isinstance(error, httpx.RequestError):
+        return f"❌ Could not connect to Open WebUI while {operation}. Please try again."
+    if isinstance(error, RuntimeError):
+        return f"❌ {error}"
+    return f"❌ {operation.capitalize()} failed ({type(error).__name__}). Check bridge logs."
+
+
 @authorized
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -1053,8 +1179,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not text:
         return
 
-    session = sessions.get(user.id)
-    model = current_model()
     target_chat_id = _resolve_target_chat_id(update, user.id)
 
     await context.bot.send_chat_action(
@@ -1062,6 +1186,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
     try:
+        model = current_model()
         if target_chat_id:
             chat_id = target_chat_id
             sessions.update(user.id, chat_id=chat_id)
@@ -1082,7 +1207,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             }
             stream = await owui.complete(
                 chat_id, model.name, text,
-                system_prompt=session.system_prompt,
                 assistant_message_id=assistant_message_id,
                 user_message=user_message,
                 stream=True,
@@ -1094,27 +1218,23 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             sessions.update(user.id, chat_id=chat_id)
             stream = await owui.complete(
                 chat_id, model.name, text,
-                system_prompt=session.system_prompt,
                 assistant_message_id=assistant_message_id,
                 user_message=user_message,
                 stream=True,
             )
-        last_tg_msg_id = await _stream_reply_to_telegram(update, chat_id, stream)
+        last_tg_msg_id = await _stream_reply_to_telegram(
+            update, chat_id, assistant_message_id, stream
+        )
     except httpx.HTTPStatusError as e:
-        log.exception("OWUI API error")
-        snippet = (e.response.text[:300] if e.response is not None else str(e))
+        log.error("Open WebUI request failed with HTTP %s", e.response.status_code)
         await update.message.reply_text(
-            f"❌ Open WebUI returned `{e.response.status_code}`\n"
-            f"Model: `{model.name}`\n"
-            f"Response: `{snippet}`",
-            parse_mode=ParseMode.MARKDOWN,
+            telegram_error_message(e, "processing your message")
         )
         return
     except Exception as e:
-        log.exception("Unhandled error")
+        log.error("Message handling failed (%s)", type(e).__name__)
         await update.message.reply_text(
-            f"❌ {type(e).__name__}: {e}\nModel: `{model.name}`",
-            parse_mode=ParseMode.MARKDOWN,
+            telegram_error_message(e, "processing your message")
         )
         return
     # Stamp this as the user's "last outbound" so a future plain (non-reply)
@@ -1130,14 +1250,13 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Download the largest photo, upload to OWUI, attach to a new chat."""
     user = update.effective_user
     caption = update.message.caption or "What's in this image?"
-    model = current_model()
-    session = sessions.get(user.id)
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
 
     try:
+        model = current_model()
         photo = update.message.photo[-1]
         tg_file = await context.bot.get_file(photo.file_id)
         file_bytes = bytes(await tg_file.download_as_bytearray())
@@ -1152,22 +1271,23 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         stream = await owui.complete(
             chat_id, model.name, caption,
-            system_prompt=session.system_prompt,
             file_ids=[file_id],
             assistant_message_id=assistant_message_id,
             user_message=user_message,
             image_data_url=image_data_url,
             stream=True,
         )
-        last_tg_msg_id = await _stream_reply_to_telegram(update, chat_id, stream)
+        last_tg_msg_id = await _stream_reply_to_telegram(
+            update, chat_id, assistant_message_id, stream
+        )
         if last_tg_msg_id:
             sessions.remember_last_outbound_for(
                 user.id, last_tg_msg_id, chat_id,
             )
     except Exception as e:
-        log.exception("Photo handling failed")
+        log.error("Photo handling failed (%s)", type(e).__name__)
         await update.message.reply_text(
-            f"❌ Failed to process image: {type(e).__name__}: {e}",
+            telegram_error_message(e, "processing your photo")
         )
 
 
@@ -1178,22 +1298,17 @@ async def post_init(app: Application) -> None:
     """
     Resolve the model before the bot starts processing messages.
 
-    Resilient to transient failures: if user-settings lookup hangs/fails,
-    the resolver falls through to first-available or env var. Only raises
-    if absolutely nothing can be resolved, and even then we log + exit
-    cleanly rather than crash-looping forever.
+    If the configured agent is unavailable, the bot remains unhealthy rather
+    than silently selecting a different model.
     """
-    log.info("Resolving model (env → user settings → first available)…")
+    log.info("Resolving DEFAULT_MODEL…")
     try:
         resolved = await resolve_model()
         set_current_model(resolved)
         log.info("✓ Model resolved: %s", resolved)
     except Exception as e:
-        log.error("Model resolution failed: %s: %s", type(e).__name__, e or repr(e))
-        log.error(
-            "Set DEFAULT_MODEL in .env, or configure a default model in "
-            "Open WebUI user settings (Settings → Interface → Default Model)."
-        )
+        log.error("Model resolution failed (%s)", type(e).__name__)
+        log.error("Set DEFAULT_MODEL to an available model ID.")
         # Don't re-raise: that kills the container. Instead, leave the model
         # unresolved so /health reports 503 and the operator gets a clear signal.
         # Any incoming message will hit current_model() and raise a clear error
@@ -1206,6 +1321,8 @@ def main() -> None:
         raise SystemExit("TELEGRAM_BOT_TOKEN is required")
     if not OPENWEBUI_API_KEY:
         raise SystemExit("OPENWEBUI_API_KEY is required")
+    if not DEFAULT_MODEL:
+        raise SystemExit("DEFAULT_MODEL is required")
 
     log.info("Starting Telegram → Open WebUI bridge (v1.2.4)")
     log.info("Open WebUI:    %s", OPENWEBUI_BASE_URL)
